@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "macc-platoon"
+version = "0.6.7+stage983evidence"
+description = "Reproducible, discrete-event vehicular platoon quorum-forwarding research MVP"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["cryptography>=41.0"]
+
+[project.optional-dependencies]
+test = ["pytest>=7.0"]
+plots = ["matplotlib>=3.7"]
+
+[project.scripts]
+macc-demo = "macc_platoon.cli:main"
+macc-dynamic = "macc_platoon.stage5.cli:main"
+macc-stage6 = "stage5.stage6_cli:main"
+macc-stage7 = "macc_platoon.stage5.stage7_cli:main"
+macc-stage8 = "macc_platoon.stage8.cli:main"
+macc-stage9 = "macc_platoon.stage9.cli:main"
+macc-stage92 = "macc_platoon.stage9.stage92:main"
+macc-stage93 = "macc_platoon.stage93.cli:main"
+macc-stage94 = "macc_platoon.stage94.cli:main"
+macc-stage95 = "macc_platoon.stage95.cli:main"
+macc-stage96 = "macc_platoon.stage96.cli:main"
+macc-stage97 = "macc_platoon.stage97.cli:main"
+macc-stage98 = "macc_platoon.stage98.cli:main"
+macc-stage981 = "macc_platoon.stage981.cli:main"
+macc-stage982 = "macc_platoon.stage982.cli:main"
+
+# v0.4.1 onwards the Stage 5 simulator lives in src/macc_platoon/stage5 and
+# ships inside the wheel; the top-level `stage5` package is a compatibility
+# shim, but it must still be installed because `macc-stage6` imports through it.
+[tool.setuptools]
+packages = ["macc_platoon", "macc_platoon.stage5", "macc_platoon.baselines", "macc_platoon.stage8", "stage5", "macc_platoon.stage9", "macc_platoon.stage93", "macc_platoon.stage94", "macc_platoon.stage95", "macc_platoon.stage96", "macc_platoon.stage97", "macc_platoon.stage98", "macc_platoon.stage981", "macc_platoon.stage982"]
+
+[tool.setuptools.package-dir]
+macc_platoon = "src/macc_platoon"
+"macc_platoon.stage5" = "src/macc_platoon/stage5"
+"macc_platoon.baselines" = "src/macc_platoon/baselines"
+"macc_platoon.stage8" = "src/macc_platoon/stage8"
+stage5 = "stage5"
+"macc_platoon.stage9" = "src/macc_platoon/stage9"
+"macc_platoon.stage93" = "src/macc_platoon/stage93"
+"macc_platoon.stage94" = "src/macc_platoon/stage94"
+"macc_platoon.stage95" = "src/macc_platoon/stage95"
+"macc_platoon.stage96" = "src/macc_platoon/stage96"
+"macc_platoon.stage97" = "src/macc_platoon/stage97"
+"macc_platoon.stage98" = "src/macc_platoon/stage98"
+"macc_platoon.stage981" = "src/macc_platoon/stage981"
+"macc_platoon.stage982" = "src/macc_platoon/stage982"
+
+[tool.setuptools.package-data]
+"macc_platoon.stage8" = ["native_cpp.cc"]
+"macc_platoon.stage9" = ["native_cpp.cc"]
+"macc_platoon.stage93" = ["native_cpp.cc", "online_core.hpp"]
+"macc_platoon.stage94" = ["native_cpp.cc", "online_core94.hpp"]
+"macc_platoon.stage95" = ["native_cpp.cc", "online_core95.hpp"]
+"macc_platoon.stage96" = ["native_cpp.cc", "online_core96.hpp", "transport96.hpp"]
+"macc_platoon.stage97" = ["native_cpp.cc", "online_core97.hpp", "transport96.hpp", "selector97.hpp"]
+"macc_platoon.stage98" = ["native_cpp.cc", "online_core98.hpp", "transport96.hpp", "selector98.hpp", "shadow_process98.hpp", "ns3_shadow98.hpp"]
+"macc_platoon.stage982" = ["native_cpp.cc", "online_core98.hpp", "transport96.hpp", "selector982.hpp", "shadow_process98.hpp", "ns3_shadow98.hpp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+

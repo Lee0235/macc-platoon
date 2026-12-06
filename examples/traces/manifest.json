@@ -1,0 +1,74 @@
+[
+  {
+    "mobility": "examples/traces/F01/mobility.csv",
+    "starts": [
+      27.6
+    ],
+    "family_id": "F01",
+    "provenance": "SUMO 1.27.0, single 2500 m edge, 20 vehicles, slow traffic, 65 km/h, SUMO seed 1"
+  },
+  {
+    "mobility": "examples/traces/F02/mobility.csv",
+    "starts": [
+      27.6
+    ],
+    "family_id": "F02",
+    "provenance": "SUMO 1.27.0, single 2500 m edge, 20 vehicles, slow traffic, 65 km/h, SUMO seed 2"
+  },
+  {
+    "mobility": "examples/traces/F03/mobility.csv",
+    "starts": [
+      27.6
+    ],
+    "family_id": "F03",
+    "provenance": "SUMO 1.27.0, single 2500 m edge, 20 vehicles, slow traffic, 65 km/h, SUMO seed 3"
+  },
+  {
+    "mobility": "examples/traces/F04/mobility.csv",
+    "starts": [
+      26.0
+    ],
+    "family_id": "F04",
+    "provenance": "SUMO 1.27.0, single 2500 m edge, 20 vehicles, paper cruise speed, 83 km/h, SUMO seed 1"
+  },
+  {
+    "mobility": "examples/traces/F05/mobility.csv",
+    "starts": [
+      26.0
+    ],
+    "family_id": "F05",
+    "provenance": "SUMO 1.27.0, single 2500 m edge, 20 vehicles, paper cruise speed, 83 km/h, SUMO seed 2"
+  },
+  {
+    "mobility": "examples/traces/F06/mobility.csv",
+    "starts": [
+      26.0
+    ],
+    "family_id": "F06",
+    "provenance": "SUMO 1.27.0, single 2500 m edge, 20 vehicles, paper cruise speed, 83 km/h, SUMO seed 3"
+  },
+  {
+    "mobility": "examples/traces/F07/mobility.csv",
+    "starts": [
+      25.8
+    ],
+    "family_id": "F07",
+    "provenance": "SUMO 1.27.0, single 2500 m edge, 20 vehicles, fast traffic, 101 km/h, SUMO seed 1"
+  },
+  {
+    "mobility": "examples/traces/F08/mobility.csv",
+    "starts": [
+      26.0
+    ],
+    "family_id": "F08",
+    "provenance": "SUMO 1.27.0, single 2500 m edge, 20 vehicles, fast traffic, 101 km/h, SUMO seed 2"
+  },
+  {
+    "mobility": "examples/traces/F09/mobility.csv",
+    "starts": [
+      25.2
+    ],
+    "family_id": "F09",
+    "provenance": "SUMO 1.27.0, single 2500 m edge, 20 vehicles, fast traffic, 101 km/h, SUMO seed 3"
+  }
+]

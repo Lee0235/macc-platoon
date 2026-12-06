@@ -1,0 +1,90 @@
+# Keep text files LF in the repository so diffs stay readable when the working
+# tree is checked out on Windows (experiment data is hashed, so it matters too).
+* text=auto eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.csv text eol=lf
+*.svg text eol=lf
+*.png binary
+*.whl binary
+*.zip binary
+# Raw external-tool artifacts must be stored byte-for-byte: rewriting their
+# line endings would alter an evidence file whose header records who produced
+# it and when. Stage 8's platoon.fcd.xml comes straight from `sumo 1.27.0`.
+results/stage8/sumo/platoon.fcd.xml -text
+results/stage8/sumo/platoon.net.xml -text
+results/stage8/sumo/platoon.nod.xml -text
+results/stage8/sumo/platoon.edg.xml -text
+results/stage8/sumo/platoon.rou.xml -text
+# Same rule for Stage 9: `run-all` invoked SUMO 1.27.0 + netconvert for real and
+# these are the unmodified outputs of that run, not derived text we may reflow.
+results/stage9/*/sumo/platoon.fcd.xml -text
+results/stage9/*/sumo/platoon.net.xml -text
+results/stage9/*/sumo/platoon.nod.xml -text
+results/stage9/*/sumo/platoon.edg.xml -text
+results/stage9/*/sumo/platoon.rou.xml -text
+# The converted mobility table is also an evidence artifact: its row count and
+# per-row values are cross-checked against platoon.fcd.xml.
+results/stage9/*/sumo/mobility.csv -text
+# Stage 9.2 signed payloads are named after their own SHA-256 and are re-hashed
+# by `stage92 audit`; any line-ending rewrite would break that identity.
+results/stage92/signed/payloads/*.bin binary
+# The rest of results/stage92 is captured output of commands that really ran on
+# Windows, so it is CRLF on disk. Store it verbatim: a checkout must reproduce
+# the exact bytes that were recorded, otherwise the logs and the bundle stop
+# being evidence of that run.
+results/stage92/** -text
+# The Linux (WSL2) re-run logs are byte-copied out of the WSL filesystem. They
+# are LF already, but keep them verbatim for the same reason.
+results/stage92_wsl/** -text
+# Stage 9.3 online run: same rule. The signed_payloads files are named after
+# their own SHA-256 and are re-hashed by `stage93 audit`, so they are binary.
+results/stage93/** -text
+results/stage93/native_*/signed_payloads/*.bin binary
+# Stage 9.4 ablation runs: captured output of real ns-3.38 executions.
+results/stage94/** -text
+results/stage94/**/*.pcap binary
+# Stage 9.5 matched-baseline runs: captured output of real ns-3.38 executions.
+results/stage95/** -text
+results/stage95/**/*.pcap binary
+results/stage95/**/signed_payloads/*.bin binary
+# Stage 9.6 pilot: captured output of real ns-3.38 executions. The audit in
+# stage96/verify.py re-hashes every file under native/ against the run record,
+# so a line-ending rewrite would make the run un-auditable.
+results/stage96/** -text
+results/stage96/**/*.pcap binary
+results/stage96/**/signed_payloads/*.bin binary
+results/stage96/**/air_frames/*.bin binary
+results/stage97/** -text
+results/stage97/**/*.pcap binary
+results/stage97/**/signed_payloads/*.bin binary
+results/stage97/**/air_frames/*.bin binary
+
+# Stage 9.8 paired channel matrix. Same reason as 9.6/9.7: stage98/verify.py
+# re-hashes every file under native/ against the run record.
+results/stage98/** -text
+results/stage98/**/*.pcap binary
+results/stage98/**/signed_payloads/*.bin binary
+results/stage98/**/air_frames/*.bin binary
+
+# Stage 9.8.1 calibration / counterfactual / cost arms. Same rule again: the
+# per-arm stage981_run_record.json and study_result.json record a sha256 for
+# every file under native/, and report.py rebuilds manifest_sha256.txt over the
+# whole tree, so any line-ending rewrite breaks both audits at once.
+results/stage981/** -text
+results/stage981/**/signed_payloads/*.bin binary
+results/stage981/**/air_frames/*.bin binary
+
+# Kept in the repository as provenance, but excluded from the exported snapshot:
+# archive/ holds the patch and run bundles that were *fed into* the project, and
+# including it made every snapshot recursively contain all earlier snapshots.
+archive/ export-ignore
+
+# Stage 9.8.2 arms: the auditor re-hashes every file under native/ against the
+# run record, so a line-ending rewrite would make a run un-auditable.
+results/stage982/** -text
+results/stage982/**/signed_payloads/*.bin binary
+results/stage982/**/air_frames/*.bin binary

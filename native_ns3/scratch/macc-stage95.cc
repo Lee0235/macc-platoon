@@ -1,0 +1,611 @@
+/* MACC-Platoon Stage 9.5: ONLINE evidence/QC with measured initialization and scheduling.
+ * All vehicles transmit live signed states. A collector freezes the states
+ * received AND verified by +80ms, committee members independently verify
+ * the whole signed evidence, actual radio-delivered votes form the QC,
+ * and RSU independently verifies that QC before signing the ACK.
+ * No pre-generated proposals/votes/QCs/ACKs. This simulates honest test
+ * identities only; dynamic BFT epoch reconfiguration is NOT established.
+ */
+#include "ns3/core-module.h"
+#include "ns3/network-module.h"
+#include "ns3/mobility-module.h"
+#include "ns3/internet-module.h"
+#include "ns3/wifi-module.h"
+#include "ns3/wave-module.h"
+#include "ns3/yans-wifi-helper.h"
+#include "ns3/udp-socket-factory.h"
+#include "online_core95.hpp"
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <iomanip>
+#include <iostream>
+#include <functional>
+#include <cmath>
+#include <iterator>
+#include <limits>
+
+using namespace ns3;
+namespace fs=std::filesystem;
+namespace M=macc93;
+namespace {
+constexpr uint32_t WIRE_MAGIC=0x4D393346; // M93F
+constexpr uint16_t PORT=9293, HEADER=16;
+struct TraceState {M::ExpectedState expected;int sendOffsetMs=0;};
+struct Round {
+    M::Policy policy; double start=0.,cutoff=0.,deadline=0.;
+    uint8_t backup=0;std::string configHash;
+    std::map<uint8_t,TraceState> trace;
+    std::set<uint8_t> configured;
+    std::map<uint8_t,M::Bytes> receivedStates;
+    std::set<uint8_t> proposedTo;
+    M::Bytes proposal;M::Evidence frozen;
+    std::map<uint8_t,M::Bytes> receivedVotes;
+    std::set<uint8_t> voted;
+    unsigned quorum=3;bool serviceDelivered=false;std::set<uint8_t> directOnTime;
+    std::string activeReportDigest;
+    bool proposed=false,reportSent=false,acked=false,failedCoverage=false,localVoted=false;
+};
+struct PacketTx {uint32_t id;uint8_t round,kind,source,target;M::Bytes payload;};
+struct PartsRx {std::vector<M::Bytes> fragments;std::vector<bool> got;bool completed=false;};
+std::array<Round,4> g_rounds;
+std::map<uint8_t,int> g_nodeIndex;
+std::vector<uint8_t> g_nodeIDs;
+NodeContainer g_nodes;
+std::vector<Ptr<Socket>> g_sockets;
+std::vector<Ipv4Address> g_ips;
+std::vector<Ptr<ConstantPositionMobilityModel>> g_positions;
+std::map<uint32_t,PacketTx> g_packets;
+std::map<std::pair<uint32_t,uint8_t>,PartsRx> g_parts;
+M::Crypto g_crypto;
+std::ofstream g_tx,g_rx,g_local,g_txfrag,g_rxfrag,g_events,g_initEvents;
+fs::path g_out;
+uint32_t g_nextId=1;
+unsigned g_chunkBytes=900;
+double g_gapMs=2.0;
+unsigned g_signUs=50,g_verifyUs=90;
+uint64_t g_txBytes=0,g_txFrags=0,g_rxFrags=0,g_invalid=0;
+std::set<std::string> g_invalidSources;
+uint8_t g_rsu=21;
+std::string g_initMode="cold",g_schedulePolicy="burst";
+std::string g_scheme="adaptive4",g_attack="none";
+uint32_t g_preflightLeadMs=2000,g_initProbesTx=0,g_initProbesRx=0;
+uint64_t g_initProbeBytes=0;
+constexpr uint32_t INIT_PROBE_BYTES=8;
+
+
+std::vector<std::string> split(const std::string& x,char ch){return M::split(x,ch);}
+std::string fixed6(double d){std::ostringstream o;o<<std::fixed<<std::setprecision(6)<<d;return o.str();}
+std::string clean(const std::string& line){if(!line.empty()&&line.back()=='\r')return line.substr(0,line.size()-1);return line;}
+std::vector<std::string> columns(const std::string& line){return split(clean(line),',');}
+M::Bytes blob(uint32_t value){M::Bytes x;M::u32(x,value);return x;}
+std::string file_for(const M::Bytes& packet){const auto hash=g_crypto.hashhex(packet);const auto path=g_out/"signed_payloads"/(hash+".bin");if(!fs::exists(path)){std::ofstream o(path,std::ios::binary);o.write(reinterpret_cast<const char*>(packet.data()),packet.size());}return (fs::path("signed_payloads")/(hash+".bin")).generic_string();}
+void ev(unsigned round,const std::string& what,uint8_t uid,const std::string& info=""){
+    g_events<<fixed6(Simulator::Now().GetSeconds())<<','<<round<<','<<what<<','<<M::node(uid)<<','<<info<<'\n';
+}
+inline bool time_ok(unsigned round){return Simulator::Now().GetSeconds()<=g_rounds.at(round).deadline+1e-9;}
+inline bool collect_ok(unsigned round){return Simulator::Now().GetSeconds()<=g_rounds.at(round).cutoff+1e-9;}
+int idx(uint8_t node){return g_nodeIndex.at(node);}
+uint8_t node_by_ip(Ipv4Address ip){for(size_t j=0;j<g_ips.size();++j)if(g_ips[j]==ip)return g_nodeIDs[j];return 0;}
+void add16(M::Bytes& b,uint16_t x){M::u16(b,x);}void add32(M::Bytes& b,uint32_t x){M::u32(b,x);}
+
+void load_keys(const fs::path& path){
+    std::ifstream in(path);M::need(bool(in),"private test-only key file absent");std::string line;
+    M::need(bool(std::getline(in,line))&&clean(line)=="node,private_key_hex,public_key_hex","invalid key CSV header");
+    std::set<uint8_t> seen;
+    while(std::getline(in,line))if(!line.empty()){
+        auto p=columns(line);M::need(p.size()==3,"bad key row");const auto uid=M::node_id(p[0]);
+        M::need(seen.insert(uid).second,"duplicate key");g_crypto.add(uid,M::unhex(p[1]),M::unhex(p[2]));
+    }
+    M::need(seen.size()==21,"all 20 identities + RSU are required");
+}
+M::Bytes configuration(const Round& r){
+    std::string comm;for(auto c:r.policy.committee){if(!comm.empty())comm+=';';comm+=M::node(c);}
+    return M::packstr({"P95",std::to_string(r.policy.round),std::to_string(r.policy.epoch),
+          std::to_string(std::llround(r.start*1000)),M::node(r.policy.leader),comm,
+          std::to_string(r.quorum),"1",std::to_string(r.policy.minEvidence),"80","420",
+          std::to_string(std::llround(g_positions.at(idx(g_rsu))->GetPosition().x*100)),
+          std::to_string(std::llround(g_positions.at(idx(g_rsu))->GetPosition().y*100)),g_scheme});
+}
+void load_rounds(const fs::path& path,double rsuX,double rsuY){
+    std::ifstream in(path);M::need(bool(in),"rounds.csv missing");std::string line;
+    M::need(bool(std::getline(in,line))&&clean(line)==
+        "round,start_s,epoch,leader,backup,committee,config_sha256,committee_size,quorum,fault_budget,scheme",
+        "Stage95 controlled rounds CSV header mismatch");
+    std::set<int> seen;
+    while(std::getline(in,line))if(!line.empty()){
+        auto p=columns(line);M::need(p.size()==11,"bad Stage95 round data");
+        int rid=std::stoi(p[0]);M::need(rid>=0&&rid<4&&seen.insert(rid).second,"bad round number");
+        M::need(p[10]==g_scheme,"scheme differs from signed input");
+        auto& r=g_rounds[rid];r.start=std::stod(p[1]);r.cutoff=r.start+0.080;r.deadline=r.start+0.420;
+        r.policy.round=uint8_t(rid);r.policy.epoch=uint16_t(std::stoul(p[2]));
+        r.policy.leader=M::node_id(p[3]);r.backup=M::node_id(p[4]);r.policy.minEvidence=13;
+        for(auto& name:split(p[5],';'))r.policy.committee.push_back(M::node_id(name));
+        const size_t n=r.policy.committee.size();
+        M::need((n==4||n==7)&&std::stoul(p[7])==n&&std::set<uint8_t>(r.policy.committee.begin(),r.policy.committee.end()).size()==n,
+                "committee has duplicate member or invalid size");
+        r.quorum=(unsigned(n)+1)/2+1;
+        M::need(std::stoul(p[8])==r.quorum&&std::stoul(p[9])==1&&2*r.quorum>n+1&&r.quorum<=n-1,
+                "quorum fails f=1 intersection/liveness bound");
+        M::need(std::find(r.policy.committee.begin(),r.policy.committee.end(),r.policy.leader)!=r.policy.committee.end(),
+                "leader outside committee");
+        std::string comm;for(auto c:r.policy.committee){if(!comm.empty())comm+=';';comm+=M::node(c);}
+        auto cfg=M::packstr({"P95",p[0],p[2],std::to_string(std::llround(r.start*1000)),p[3],comm,
+              p[8],p[9],"13","80","420",std::to_string(std::llround(rsuX*100)),
+              std::to_string(std::llround(rsuY*100)),g_scheme});
+        r.configHash=g_crypto.hashhex(cfg);r.policy.configHash=r.configHash;
+        M::need(r.configHash==p[6],"signed Stage95 scheme/committee/quorum/geometry binding mismatch");
+    }
+    M::need(seen.size()==4,"need exactly four rounds");
+    for(int r=1;r<4;r++)M::need(std::abs(g_rounds[r].start-g_rounds[r-1].start-0.7)<1e-6,"round period != 700ms");
+}
+void load_states(const fs::path& path){
+    std::ifstream in(path);M::need(bool(in),"states.csv missing");std::string line;
+    M::need(bool(std::getline(in,line))&&clean(line)=="round,vehicle,observed_ms,x_cm,y_cm,speed_cms,send_offset_ms","state CSV header invalid");
+    while(std::getline(in,line))if(!line.empty()){
+        auto p=columns(line);M::need(p.size()==7,"bad state CSV row");auto rid=std::stoi(p[0]);M::need(rid>=0&&rid<4,"state wrong round");
+        uint8_t uid=M::node_id(p[1]);M::need(uid!=21,"RSU state");auto& r=g_rounds[rid];
+        TraceState s; s.expected={std::stoi(p[3]),std::stoi(p[4]),std::stoi(p[5]),std::stoi(p[2])};s.sendOffsetMs=std::stoi(p[6]);
+        M::need(s.sendOffsetMs>=0&&s.sendOffsetMs<80&&s.expected.observedMs<=std::llround(r.start*1000)&&s.expected.speed>=0,"state timestamp/window invalid");
+        M::need(r.trace.emplace(uid,s).second,"duplicate state actor");
+    }
+    for(auto& r:g_rounds)M::need(r.trace.size()==20,"missing SUMO state row");
+}
+
+void load_schedule(const fs::path& path){
+    std::ifstream in(path);M::need(bool(in),"Stage94 schedule CSV missing");std::string line;
+    M::need(bool(std::getline(in,line))&&clean(line)=="round,vehicle,send_offset_ms", "Stage94 schedule CSV header mismatch");
+    std::set<std::pair<int,uint8_t>> seen;
+    while(std::getline(in,line))if(!line.empty()){
+        auto p=columns(line);M::need(p.size()==3,"invalid Stage94 schedule row");
+        int r=std::stoi(p[0]);M::need(r>=0&&r<4,"invalid schedule round");
+        uint8_t u=M::node_id(p[1]);M::need(u!=g_rsu && g_rounds[r].trace.count(u),"unknown schedule vehicle");
+        int ms=std::stoi(p[2]);M::need(ms>=0&&ms<=65,"schedule offset outside bounded collection window");
+        M::need(seen.insert({r,u}).second,"duplicate Stage94 schedule actor");
+        g_rounds[r].trace.at(u).sendOffsetMs=ms;
+    }
+    M::need(seen.size()==80,"Stage94 requires one schedule entry per vehicle per round");
+}
+
+void preflight_probe(uint8_t source,uint8_t target,unsigned attempt){
+    M::need(source!=target&&source>0&&target>0,"invalid neighbor probe endpoints");
+    const uint8_t bytes[INIT_PROBE_BYTES]={'M','9','4','P',source,target,uint8_t(attempt),1};
+    auto packet=Create<Packet>(bytes,INIT_PROBE_BYTES);
+    int result=g_sockets.at(idx(source))->SendTo(packet,0,
+               InetSocketAddress(g_ips.at(idx(target)),PORT));
+    if(result>=0){g_initProbesTx++;g_initProbeBytes+=INIT_PROBE_BYTES;}
+    g_initEvents<<fixed6(Simulator::Now().GetSeconds())<<",TX,"<<M::node(source)
+       <<','<<M::node(target)<<','<<attempt<<','<<(result>=0?"SUBMITTED":"SENDTO_FAILED")
+       <<','<<(result>=0?INIT_PROBE_BYTES:0)<<'\n';
+}
+void schedule_preflight(){
+    if(g_initMode=="cold")return;
+    std::set<std::pair<uint8_t,uint8_t>> pairs;
+    for(const auto& r:g_rounds){
+        if(g_scheme=="direct"){
+            for(const auto& member:r.trace)pairs.insert({member.first,g_rsu});
+            continue;
+        }
+        if(g_scheme=="aggregation"){
+            for(const auto& member:r.trace) if(member.first!=r.policy.leader)
+                pairs.insert({member.first,r.policy.leader});
+            pairs.insert({r.policy.leader,g_rsu});continue;
+        }
+        for(const auto& member:r.trace) if(member.first!=r.policy.leader)
+            pairs.insert({member.first,r.policy.leader});
+        for(auto member:r.policy.committee){
+            pairs.insert({g_rsu,member});
+            if(member!=r.policy.leader)pairs.insert({member,r.policy.leader});
+        }
+        pairs.insert({r.policy.leader,g_rsu});pairs.insert({g_rsu,r.policy.leader});
+    }
+    const double first=g_rounds[0].start-double(g_preflightLeadMs)/1000.0;
+    M::need(first>=0.1,"preflight start too early for mobility trace");
+    // Two explicit, metered waves. The first precedes a potential 1-second
+    // ARP retry timer; the second is not hidden/free initialization traffic.
+    unsigned index=0;
+    for(const auto& pair:pairs){
+        for(unsigned attempt=0;attempt<2;attempt++){
+            double t=first+double(attempt)*0.70+double(index)*0.002;
+            M::need(t<g_rounds[0].start-0.10,"preflight probes overlap first consensus round");
+            Simulator::Schedule(Seconds(t),&preflight_probe,pair.first,pair.second,attempt);
+        }
+        index++;
+    }
+}
+
+std::map<uint8_t,M::ExpectedState> expected(const Round& r){
+    std::map<uint8_t,M::ExpectedState> s;for(auto& [u,v]:r.trace)s[u]=v.expected;return s;
+}
+void load_mobility(const fs::path& path,double& lastTime){
+    std::ifstream in(path);M::need(bool(in),"SUMO mobility file missing");std::string line;
+    M::need(bool(std::getline(in,line))&&clean(line)=="time_s,node,x_m,y_m,speed_mps,active","bad FCD CSV format");
+    for(size_t i=0;i<g_nodeIDs.size();i++){
+        auto model=CreateObject<ConstantPositionMobilityModel>();g_nodes.Get(i)->AggregateObject(model);
+        model->SetPosition(Vector(1e7+i*100.,0,0));g_positions.push_back(model);
+    }
+    lastTime=0;std::set<std::pair<double,uint8_t>> seen;
+    while(std::getline(in,line))if(!line.empty()){
+        auto p=columns(line);M::need(p.size()==6,"invalid mobility row");
+        auto uid=M::node_id(p[1]);M::need(uid!=21,"RSU in SUMO FCD");double t=std::stod(p[0]),x=std::stod(p[2]),y=std::stod(p[3]);
+        M::need(t>=0&&std::isfinite(t)&&std::isfinite(x)&&std::isfinite(y)&&seen.insert({t,uid}).second,"invalid/duplicate FCD sample");
+        if(p[5]=="0")x=1e7+idx(uid)*100.;else M::need(p[5]=="1","invalid active column");
+        Simulator::Schedule(Seconds(t),&ConstantPositionMobilityModel::SetPosition,g_positions.at(idx(uid)),Vector(x,y,0));
+        lastTime=std::max(lastTime,t);
+    }
+}
+
+void frag_tx(uint32_t id,uint16_t part){
+    auto it=g_packets.find(id);if(it==g_packets.end())return;
+    const auto& x=it->second; if(!time_ok(x.round))return;
+    const unsigned total=(x.payload.size()+g_chunkBytes-1)/g_chunkBytes;
+    const size_t lo=size_t(part)*g_chunkBytes,hi=std::min(x.payload.size(),lo+g_chunkBytes);
+    if(part>=total)return;
+    M::Bytes wire;add32(wire,WIRE_MAGIC);add32(wire,id);add16(wire,part);add16(wire,total);
+    wire.push_back(1);wire.push_back(0);add16(wire,uint16_t(hi-lo));
+    wire.insert(wire.end(),x.payload.begin()+lo,x.payload.begin()+hi);
+    auto ip=x.target==0 ? Ipv4Address("255.255.255.255") : g_ips.at(idx(x.target));
+    Ptr<Packet> pkt=Create<Packet>(wire.data(),wire.size());
+    int result=g_sockets.at(idx(x.source))->SendTo(pkt,0,InetSocketAddress(ip,PORT));
+    if(result>=0){g_txBytes+=wire.size();g_txFrags++;g_txfrag<<fixed6(Simulator::Now().GetSeconds())<<','<<id<<','<<M::node(x.source)<<','<<(x.target==0?"BCAST":M::node(x.target))<<','<<part<<','<<total<<','<<wire.size()<<'\n';}
+}
+void transmit(uint32_t id){
+    auto it=g_packets.find(id);if(it==g_packets.end())return;const auto& x=it->second;
+    if(!time_ok(x.round)){ev(x.round,"tx_after_deadline_blocked",x.source);return;}
+    const std::string path=file_for(x.payload);
+    g_tx<<fixed6(Simulator::Now().GetSeconds())<<','<<id<<','<<int(x.round)<<','<<int(x.kind)<<','<<M::node(x.source)<<','<<(x.target==0?"BCAST":M::node(x.target))<<','<<g_crypto.hashhex(x.payload)<<','<<x.payload.size()<<','<<path<<'\n';
+    ev(x.round,"online_signed_tx",x.source,std::to_string(id));
+    const unsigned total=(x.payload.size()+g_chunkBytes-1)/g_chunkBytes;
+    M::need(total>0&&total<=200,"online message size exceeds 200-fragment cap");
+    for(unsigned part=0;part<total;part++)Simulator::Schedule(MilliSeconds(g_gapMs*part),&frag_tx,id,uint16_t(part));
+}
+uint32_t send(M::Message msg){
+    M::need(time_ok(msg.round),"signing after consensus deadline");
+    auto bytes=M::encode(msg,g_crypto);M::need(bytes.size()<=100000,"oversized signed application message");
+    uint32_t id=g_nextId++;g_packets[id]={id,msg.round,msg.kind,msg.from,msg.to,std::move(bytes)};
+    Simulator::Schedule(MicroSeconds(g_signUs),&transmit,id);
+    return id;
+}
+M::Bytes local_sign(M::Message msg){
+    M::need(time_ok(msg.round),"late local signature");auto bytes=M::encode(msg,g_crypto);
+    auto id=g_nextId++;auto path=file_for(bytes);
+    g_local<<fixed6(Simulator::Now().GetSeconds()+g_signUs/1e6)<<','<<id<<','<<int(msg.round)<<','<<int(msg.kind)<<','<<M::node(msg.from)<<','<<M::node(msg.to)<<','<<g_crypto.hashhex(bytes)<<','<<bytes.size()<<','<<path<<'\n';
+    ev(msg.round,"online_local_signature",msg.from,std::to_string(id));return bytes;
+}
+void maybe_report(unsigned r);
+void collect_close(unsigned r){
+    auto& x=g_rounds.at(r);
+    if(g_scheme=="direct")return; // direct has no collector and no QC
+    if(x.proposed)return;
+    if(g_scheme=="aggregation"){
+        if(x.receivedStates.size()<x.policy.minEvidence){
+            x.failedCoverage=true;ev(r,"service_coverage_failure",x.policy.leader,
+                            std::to_string(x.receivedStates.size()));return;
+        }
+        // The aggregation service has only an authorized-aggregator signature,
+        // not individually verifiable evidence at RSU or a quorum certificate.
+        x.frozen=M::evidence_of(g_crypto,x.policy,expected(x),[&](){
+           std::vector<M::Bytes> s;for(auto& a:x.receivedStates)s.push_back(a.second);return s;
+        }());
+        int submittedMean=x.frozen.mean;
+        if(g_attack=="signed_false_aggregate")submittedMean+=1000;
+        M::Message report;report.kind=M::REPORT;report.round=r;report.epoch=x.policy.epoch;
+        report.from=x.policy.leader;report.to=g_rsu;
+        report.body=M::packstr({"SERVICE_AGG95",x.configHash,
+             std::to_string(x.frozen.bitmap),std::to_string(submittedMean),
+             std::to_string(x.frozen.members.size())});
+        x.reportSent=true;ev(r,"service_aggregate_signed",x.policy.leader,
+                       std::to_string(submittedMean));send(report);return;
+    }
+    if(x.receivedStates.size()<x.policy.minEvidence){x.failedCoverage=true;ev(r,"coverage_failure",x.policy.leader,std::to_string(x.receivedStates.size()));return;}
+    if(!x.configured.count(x.policy.leader)){ev(r,"leader_config_missing",x.policy.leader);return;}
+    std::vector<M::Bytes> states;for(auto& [_,msg]:x.receivedStates)states.push_back(msg);
+    x.frozen=M::evidence_of(g_crypto,x.policy,expected(x),states);
+    x.proposed=true;
+    M::Message p;p.kind=M::PROPOSAL;p.round=r;p.epoch=x.policy.epoch;p.from=x.policy.leader;p.to=0;
+    p.body=M::pack(M::proposal_parts(x.policy,x.frozen));
+    // The collector must sign its own vote against the exact frozen set.
+    M::Message local;local.kind=M::VOTE;local.round=r;local.epoch=x.policy.epoch;
+    local.from=x.policy.leader;local.to=x.policy.leader;local.body=M::pack(M::vote_parts(x.policy,x.frozen));
+    x.receivedVotes[x.policy.leader]=local_sign(local);x.localVoted=true;
+    ev(r,"evidence_frozen",x.policy.leader,std::to_string(states.size()));
+    send(p); // send after actual receipt and evidence freeze, NEVER pre-signed
+}
+void create_state(unsigned r,uint8_t uid){
+    auto& x=g_rounds.at(r);if(!collect_ok(r))return;
+    auto t=x.trace.at(uid).expected;
+    // Fail closed if the actual ns-3 node position does not agree with the
+    // immutable SUMO observation used for the online message signature.
+    auto actual=g_positions.at(idx(uid))->GetPosition();
+    M::need(std::llround(actual.x*100)==t.x && std::llround(actual.y*100)==t.y,
+            "native mobility position differs from signed SUMO sample at send");
+    M::Message m;m.kind=M::STATE;m.round=r;m.epoch=x.policy.epoch;m.from=uid;
+    m.to=(g_scheme=="direct"?g_rsu:x.policy.leader);
+    m.body=M::packstr({x.configHash,std::to_string(t.x),std::to_string(t.y),
+                   std::to_string(t.speed),std::to_string(t.observedMs)});
+    if(uid==x.policy.leader && g_scheme!="direct"){
+        auto bytes=local_sign(m);
+        Simulator::Schedule(MicroSeconds(g_signUs+g_verifyUs),[r,uid,bytes]() {
+            auto& rd=g_rounds[r];if(!collect_ok(r))return;
+            auto msg=M::decode(bytes,g_crypto);M::check_state(msg,rd.policy,expected(rd));
+            rd.receivedStates[uid]=bytes;ev(r,"local_state_verified",uid);
+        });
+    }else{send(m);}
+}
+void create_config(unsigned r,uint8_t recipient){
+    auto& rd=g_rounds[r];if(!time_ok(r))return;
+    std::string comm;for(auto u:rd.policy.committee){if(!comm.empty())comm+=';';comm+=M::node(u);}
+    M::Message m;m.kind=M::CONFIG;m.from=g_rsu;m.to=recipient;m.round=r;m.epoch=rd.policy.epoch;
+    m.body=M::packstr({"P95",std::to_string(r),std::to_string(rd.policy.epoch),
+          std::to_string(std::llround(rd.start*1000)),M::node(rd.policy.leader),comm,
+          std::to_string(rd.quorum),"1","13","80","420",
+          std::to_string(std::llround(g_positions[idx(g_rsu)]->GetPosition().x*100)),
+          std::to_string(std::llround(g_positions[idx(g_rsu)]->GetPosition().y*100)),g_scheme});
+    M::need(g_crypto.hashhex(m.body)==rd.configHash,"RSU config mismatch during online signing");
+    send(m);
+}
+void process_proposal(unsigned r,uint8_t receiver,const M::Bytes& signedBytes){
+    auto& x=g_rounds[r];if(!time_ok(r)||!x.configured.count(receiver)||x.voted.count(receiver))return;
+    auto parsed=M::decode(signedBytes,g_crypto);
+    auto e=M::validate_proposal(g_crypto,parsed,x.policy,expected(x));
+    // All evidence checked with Ed25519 before the member signs this vote.
+    x.proposedTo.insert(receiver);
+    M::Message vote;vote.kind=M::VOTE;vote.round=r;vote.epoch=x.policy.epoch;
+    vote.from=receiver;vote.to=x.policy.leader;vote.body=M::pack(M::vote_parts(x.policy,e));
+    x.voted.insert(receiver);ev(r,"committee_evidence_verified",receiver,std::to_string(e.members.size()));send(vote);
+}
+void maybe_report(unsigned r){
+    auto& x=g_rounds[r];if(!time_ok(r)||!x.proposed||x.reportSent||x.receivedVotes.size()<x.quorum)return;
+    std::vector<M::Bytes> ballots;for(auto& [uid,bytes]:x.receivedVotes){
+        auto vote=M::decode(bytes,g_crypto);M::check_vote(vote,x.policy,x.frozen);ballots.push_back(bytes);
+    }
+    x.reportSent=true;x.activeReportDigest=x.frozen.reportDigest;
+    M::Message report;report.kind=M::REPORT;report.round=r;report.epoch=x.policy.epoch;
+    report.from=x.policy.leader;report.to=g_rsu;
+    report.body=M::pack(M::report_parts(x.policy,x.frozen,ballots));
+    ev(r,"quorum_formed_online",x.policy.leader,std::to_string(ballots.size()));send(report);
+}
+void accept_authenticated(uint8_t receiver,uint8_t sender,uint32_t id,M::Bytes signedBytes){
+    M::Message m;
+    try{m=M::decode(signedBytes,g_crypto);}catch(const std::exception& e){g_invalid++;return;}
+    if(m.from!=sender||m.round>=4||(m.to!=receiver&&m.to!=0)){g_invalid++;return;}
+    unsigned r=m.round;auto& x=g_rounds[r];
+    if(!time_ok(r)){ev(r,"late_verified_rx",receiver,std::to_string(id));return;}
+    if(m.epoch!=x.policy.epoch){g_invalid++;return;}
+    try{
+        if(g_scheme=="direct"){
+            if(m.kind==M::STATE && receiver==g_rsu){
+                auto parsed=M::unstr(m.body);
+                // Direct RSU knows the sender identity and signed fields,
+                // not the sender's objective SUMO ground truth. Physical-state
+                // consistency is checked by the OFFLINE experiment auditor.
+                M::need(parsed.size()==5 && parsed[0]==x.configHash,
+                   "invalid Direct service state format/config");
+                x.directOnTime.insert(sender);
+                ev(r,"direct_signed_state_verified",receiver,M::node(sender));
+            }
+            return;
+        }
+        if(g_scheme=="aggregation"){
+            if(m.kind==M::STATE && receiver==x.policy.leader && collect_ok(r)){
+                M::check_state(m,x.policy,expected(x));
+                x.receivedStates.emplace(sender,signedBytes);
+                ev(r,"service_state_received",receiver,M::node(sender));
+            }else if(m.kind==M::REPORT && receiver==g_rsu && sender==x.policy.leader){
+                auto p=M::unstr(m.body);M::need(p.size()==5 && p[0]=="SERVICE_AGG95"
+                  &&p[1]==x.configHash,"invalid service aggregate signature/binding");
+                const auto mask=std::stoul(p[2]);const auto n=std::stoul(p[4]);
+                M::need(n>=13 && n<=20 && __builtin_popcount(mask)==int(n),
+                  "invalid service reported coverage");
+                x.serviceDelivered=true;
+                // Signed aggregator claims are NOT independently substantiated
+                // by individual vehicle signatures: explicitly no QC here.
+                ev(r,"aggregation_signed_report_accepted_no_qc",receiver,p[3]);
+            }
+            return;
+        }
+        if(m.kind==M::CONFIG && m.from==g_rsu && m.to==receiver){
+            M::need(g_crypto.hashhex(m.body)==x.configHash,"unauthorized config hash");
+            M::need(std::find(x.policy.committee.begin(),x.policy.committee.end(),receiver)!=x.policy.committee.end(),"config to outsider");
+            x.configured.insert(receiver);ev(r,"config_verified",receiver);
+        }else if(m.kind==M::STATE && receiver==x.policy.leader && collect_ok(r)){
+            M::check_state(m,x.policy,expected(x));
+            if(!x.receivedStates.count(sender)){x.receivedStates[sender]=signedBytes;ev(r,"state_verified",receiver,M::node(sender));}
+        }else if(m.kind==M::PROPOSAL && receiver!=x.policy.leader && x.policy.leader==sender){
+            if(x.configured.count(receiver))process_proposal(r,receiver,signedBytes);
+            else ev(r,"proposal_without_config_ignored",receiver);
+        }else if(m.kind==M::VOTE && receiver==x.policy.leader && x.proposed){
+            M::check_vote(m,x.policy,x.frozen);
+            if(!x.receivedVotes.count(sender)){x.receivedVotes[sender]=signedBytes;ev(r,"vote_verified",receiver,M::node(sender));maybe_report(r);}
+        }else if(m.kind==M::REPORT && receiver==g_rsu && sender==x.policy.leader){
+            auto proof=M::validate_report(g_crypto,m,x.policy,expected(x));
+            M::Message ack;ack.kind=M::ACK;ack.round=r;ack.epoch=x.policy.epoch;ack.from=g_rsu;ack.to=x.policy.leader;
+            ack.body=M::packstr({x.configHash,proof.reportDigest});
+            ev(r,"rsu_verified_qc_and_evidence",g_rsu,std::to_string(proof.members.size()));send(ack);
+        }else if(m.kind==M::ACK && receiver==x.policy.leader && sender==g_rsu && x.reportSent){
+            M::need(M::unpack(m.body)==std::vector<M::Bytes>({M::raw(x.configHash),M::raw(x.activeReportDigest)}),"ACK digest mismatch");
+            x.acked=true;ev(r,"rsu_ack_verified_before_deadline",receiver);
+        }
+    }catch(const std::exception& e){g_invalid++;ev(r,"rejected_invalid_protocol",receiver,std::to_string(id));}
+}
+void socket_rx(Ptr<Socket> socket){
+    int self=-1;for(size_t i=0;i<g_sockets.size();++i)if(socket==g_sockets[i]){self=int(i);break;}
+    if(self<0)return;
+    const uint8_t receiver=g_nodeIDs[self];Address address;Ptr<Packet> pkt;
+    while((pkt=socket->RecvFrom(address))){
+        if(!InetSocketAddress::IsMatchingType(address))continue;
+        auto sender=node_by_ip(InetSocketAddress::ConvertFrom(address).GetIpv4());if(!sender)continue;
+        if(pkt->GetSize()==INIT_PROBE_BYTES){
+            uint8_t b[INIT_PROBE_BYTES];pkt->CopyData(b,INIT_PROBE_BYTES);
+            if(b[0]=='M'&&b[1]=='9'&&b[2]=='4'&&b[3]=='P'
+                    &&b[4]==sender&&b[5]==receiver){
+                g_initProbesRx++;
+                g_initEvents<<fixed6(Simulator::Now().GetSeconds())<<",RX,"<<M::node(sender)
+                   <<','<<M::node(receiver)<<','<<unsigned(b[6])<<",DELIVERED,"
+                   <<INIT_PROBE_BYTES<<'\n';
+            }
+            continue;
+        }
+        if(pkt->GetSize()<HEADER)continue;
+        M::Bytes b(pkt->GetSize());pkt->CopyData(b.data(),b.size());
+        size_t p=0;auto magic=M::get32(b,p),id=M::get32(b,p);auto frag=M::get16(b,p),total=M::get16(b,p);
+        uint8_t kind=b[p++];p++;auto length=M::get16(b,p);
+        if(magic!=WIRE_MAGIC||kind!=1||length!=b.size()-HEADER||total==0||total>200||frag>=total)continue;
+        g_rxFrags++;g_rxfrag<<fixed6(Simulator::Now().GetSeconds())<<','<<id<<','<<M::node(receiver)<<','<<M::node(sender)<<','<<frag<<','<<total<<','<<b.size()<<'\n';
+        const auto key=std::make_pair(id,receiver);auto& re=g_parts[key];
+        if(re.got.empty()){re.got.resize(total,false);re.fragments.resize(total);}
+        if(re.got.size()!=total||re.completed||re.got[frag])continue;
+        re.fragments[frag]=M::Bytes(b.begin()+p,b.end());re.got[frag]=true;
+        if(!std::all_of(re.got.begin(),re.got.end(),[](bool v){return v;}))continue;
+        re.completed=true;M::Bytes complete;for(auto& x:re.fragments)complete.insert(complete.end(),x.begin(),x.end());
+        // The reassembled message is cryptographically validated after a
+        // modeled verification delay, not merely assumed valid on delivery.
+        auto path=file_for(complete);const auto hash=g_crypto.hashhex(complete);
+        const double completed=Simulator::Now().GetSeconds();
+        unsigned verifyCount=1;
+        if(complete.size()>=6 && (complete[5]==M::PROPOSAL||complete[5]==M::REPORT))verifyCount=17;
+        const double verified=completed+double(g_verifyUs)*verifyCount/1e6;
+        int rr=(complete.size()>=7?complete[6]:255);
+        g_rx<<fixed6(completed)<<','<<fixed6(verified)<<','<<id<<','<<rr<<','<<(complete.size()>5?int(complete[5]):0)<<','
+            <<M::node(receiver)<<','<<M::node(sender)<<','<<hash<<','<<complete.size()<<','<<path<<'\n';
+        Simulator::Schedule(MicroSeconds(g_verifyUs*verifyCount),&accept_authenticated,receiver,sender,id,complete);
+    }
+}
+}
+int main(int argc,char** argv){
+    std::string rounds,states,keys,mobility,out,runToken,schedule,initMode="cold",schedulePolicy="burst";
+    std::string studyScheme="adaptive4",attack="none";
+    double rsuX=500,rsuY=2,power=27,exponent=2.0;
+    uint32_t seed=1,run=1,chunk=900,signUs=50,verifyUs=90,preflightLeadMs=2000;
+    double chunkGap=2.0;bool pcap=true;
+    CommandLine cmd(__FILE__);
+    cmd.AddValue("rounds","Stage9.3 online rounds.csv",rounds);
+    cmd.AddValue("states","Stage9.3 online states.csv",states);
+    cmd.AddValue("keys","Stage9.3 TEST_ONLY private/public keys CSV",keys);
+    cmd.AddValue("mobility","Stage8 SUMO mobility trace",mobility);
+    cmd.AddValue("out","Native output directory",out);
+    cmd.AddValue("rsuX","RSU x meters",rsuX);cmd.AddValue("rsuY","RSU y meters",rsuY);
+    cmd.AddValue("seed","Radio seed",seed);cmd.AddValue("run","Radio RNG run",run);
+    cmd.AddValue("txPowerDbm","Transmission power",power);
+    cmd.AddValue("pathLossExponent","LogDistance propagation exponent",exponent);
+    cmd.AddValue("chunkBytes","Application fragment size",chunk);
+    cmd.AddValue("chunkGapMs","Application fragment send gap",chunkGap);
+    cmd.AddValue("signCostUs","Assumed Ed25519 signing cost in simulated microseconds",signUs);
+    cmd.AddValue("verifyCostUs","Assumed Ed25519 verify cost in simulated microseconds",verifyUs);
+    cmd.AddValue("pcap","Record 802.11p PCAP",pcap);
+    cmd.AddValue("runToken","32 lowercase hex run token",runToken);
+    cmd.AddValue("schedule","Stage94 schedule.csv (80 timed vehicle actions)",schedule);
+    cmd.AddValue("initMode","cold or preflight, charged on-channel UDP probes",initMode);
+    cmd.AddValue("schedulePolicy","burst or spread schedule label",schedulePolicy);
+    cmd.AddValue("preflightLeadMs","probe initialization lead time in ms",preflightLeadMs);
+    cmd.AddValue("studyScheme","fixed4, adaptive4, fixed7, adaptive7, direct, aggregation",studyScheme);
+    cmd.AddValue("attack","none or signed_false_aggregate (aggregation only)",attack);
+    cmd.Parse(argc,argv);
+    if(rounds.empty()||states.empty()||keys.empty()||mobility.empty()||out.empty()||
+       !std::isfinite(rsuX)||!std::isfinite(rsuY)||!std::isfinite(power)||
+       exponent<1.5||exponent>5.0||chunk<64||chunk>1200||chunkGap<0.5||chunkGap>20.0||
+       signUs>10000||verifyUs>10000||schedule.empty()||
+       (initMode!="cold"&&initMode!="preflight")||
+       (schedulePolicy!="burst"&&schedulePolicy!="spread")||
+       std::set<std::string>({"fixed4","adaptive4","fixed7","adaptive7","direct","aggregation"}).count(studyScheme)!=1||
+       (attack!="none"&&!(studyScheme=="aggregation"&&attack=="signed_false_aggregate"))||
+       preflightLeadMs<1800||preflightLeadMs>3500){
+        std::cerr<<"Stage93 requires --rounds --states --keys --mobility --out and safe parameters\n";return 2;
+    }
+    if(!runToken.empty()){if(runToken.size()!=32||!std::all_of(runToken.begin(),runToken.end(),[](char c){return(c>='0'&&c<='9')||(c>='a'&&c<='f');})){std::cerr<<"bad run token\n";return 2;}}
+    g_chunkBytes=chunk;g_gapMs=chunkGap;g_signUs=signUs;g_verifyUs=verifyUs;
+    g_initMode=initMode;g_schedulePolicy=schedulePolicy;g_preflightLeadMs=preflightLeadMs;
+    g_scheme=studyScheme;g_attack=attack;
+    RngSeedManager::SetSeed(seed);RngSeedManager::SetRun(run);
+    try{
+        g_out=fs::absolute(out);fs::create_directories(g_out/"signed_payloads");
+        for(uint8_t u=1;u<=21;u++)g_nodeIDs.push_back(u);
+        std::sort(g_nodeIDs.begin(),g_nodeIDs.end(),[](uint8_t a,uint8_t b){return M::node(a)<M::node(b);});
+        for(size_t i=0;i<g_nodeIDs.size();i++)g_nodeIndex[g_nodeIDs[i]]=int(i);
+        load_keys(keys);load_rounds(rounds,rsuX,rsuY);load_states(states);load_schedule(schedule);
+        g_nodes.Create(g_nodeIDs.size());double lastMobility=0;
+        load_mobility(mobility,lastMobility);
+        M::need(lastMobility>=g_rounds[3].deadline,"SUMO mobility shorter than 4 rounds");
+        g_positions.at(idx(g_rsu))->SetPosition(Vector(rsuX,rsuY,0));
+        auto open=[](std::ofstream& stream,const char* name,const char* head){stream.open(g_out/name);M::need(bool(stream),std::string("cannot write ")+name);stream<<head<<'\n';};
+        open(g_tx,"tx_messages.csv","time_s,id,round,kind,source,target,sha256,bytes,file");
+        open(g_rx,"rx_messages.csv","complete_s,verified_s,id,round,kind,receiver,source,sha256,bytes,file");
+        open(g_local,"local_messages.csv","ready_s,id,round,kind,source,target,sha256,bytes,file");
+        open(g_txfrag,"tx_fragments.csv","time_s,id,source,target,fragment,total,app_wire_bytes");
+        open(g_rxfrag,"rx_fragments.csv","time_s,id,receiver,source,fragment,total,app_wire_bytes");
+        open(g_events,"online_events.csv","time_s,round,event,node,detail");
+        open(g_initEvents,"initialization_events.csv","time_s,direction,source,target,attempt,status,udp_payload_bytes");
+        YansWifiChannelHelper channel;channel.SetPropagationDelay("ns3::ConstantSpeedPropagationDelayModel");
+        channel.AddPropagationLoss("ns3::LogDistancePropagationLossModel","Exponent",DoubleValue(exponent));
+        YansWifiPhyHelper phy;phy.SetChannel(channel.Create());phy.Set("TxPowerStart",DoubleValue(power));phy.Set("TxPowerEnd",DoubleValue(power));
+        Wifi80211pHelper wifi=Wifi80211pHelper::Default();
+        wifi.SetRemoteStationManager("ns3::ConstantRateWifiManager","DataMode",StringValue("OfdmRate6MbpsBW10MHz"),
+                                      "ControlMode",StringValue("OfdmRate6MbpsBW10MHz"));
+        NqosWaveMacHelper mac=NqosWaveMacHelper::Default();NetDeviceContainer dev=wifi.Install(phy,mac,g_nodes);
+        InternetStackHelper internet;internet.Install(g_nodes);
+        Ipv4AddressHelper ip;ip.SetBase("10.93.0.0","255.255.0.0");auto iface=ip.Assign(dev);
+        for(size_t i=0;i<g_nodeIDs.size();i++){
+            g_ips.push_back(iface.GetAddress(i));auto s=Socket::CreateSocket(g_nodes.Get(i),UdpSocketFactory::GetTypeId());
+            s->SetAllowBroadcast(true);
+            M::need(s->Bind(InetSocketAddress(Ipv4Address::GetAny(),PORT))>=0,"UDP bind failed");
+            s->SetRecvCallback(MakeCallback(&socket_rx));g_sockets.push_back(s);
+        }
+        if(pcap)phy.EnablePcapAll((g_out/"online-80211p").string(),true);
+        schedule_preflight();
+        for(unsigned r=0;r<4;r++){
+            auto& plan=g_rounds[r];
+            if(g_scheme!="direct"&&g_scheme!="aggregation"){
+                for(size_t i=0;i<plan.policy.committee.size();i++){
+                    auto u=plan.policy.committee[i];
+                    Simulator::Schedule(Seconds(plan.start+0.001+i*0.001),&create_config,r,u);
+                }
+            }
+            for(auto& [uid,s]:plan.trace){
+                Simulator::Schedule(Seconds(plan.start+s.sendOffsetMs/1000.),&create_state,r,uid);
+            }
+            Simulator::Schedule(Seconds(plan.cutoff),&collect_close,r);
+        }
+        Simulator::Stop(Seconds(g_rounds[3].deadline+0.25));
+        Simulator::Run();Simulator::Destroy();
+        g_tx.flush();g_rx.flush();g_local.flush();g_txfrag.flush();g_rxfrag.flush();g_events.flush();g_initEvents.flush();
+        unsigned successful=0;for(auto& r:g_rounds){
+            if(g_scheme=="direct"){
+                if(r.directOnTime.size()>=r.policy.minEvidence)successful++;
+            }else if(g_scheme=="aggregation"){
+                if(r.serviceDelivered)successful++;
+            }else if(r.acked)successful++;
+        }
+        std::ofstream o(g_out/"native_run.json");
+        o<<"{\n  \"simulator\": \"ns-3\",\n  \"wireless\": \"802.11p OCB 10 MHz\",\n"
+         <<"  \"mode\": \""<<((g_scheme=="direct"||g_scheme=="aggregation")?"service_reference_signed_only":"online_runtime_ed25519")<<"\",\n  \"ns3_expected_release\": \"3.38\",\n"
+         <<"  \"run_token\": \""<<runToken<<"\",\n  \"node_count\": 21,\n"
+         <<"  \"online_signatures\": true,\n  \"presigned_qc\": false,\n"
+         <<"  \"seed\": "<<seed<<",\n  \"rng_run\": "<<run<<",\n"
+         <<"  \"rsu_x_cm\": "<<std::llround(rsuX*100)<<",\n  \"rsu_y_cm\": "<<std::llround(rsuY*100)<<",\n"
+         <<"  \"collection_window_ms\": 80,\n  \"consensus_deadline_ms\": 420,\n"
+         <<"  \"sign_cost_us_assumed\": "<<signUs<<",\n  \"verify_cost_us_assumed\": "<<verifyUs<<",\n"
+         <<"  \"chunk_bytes\": "<<g_chunkBytes<<",\n"
+         <<"  \"chunk_gap_ms\": "<<g_gapMs<<",\n"
+         <<"  \"app_fragment_tx_bytes\": "<<g_txBytes<<",\n  \"app_fragment_tx_count\": "<<g_txFrags<<",\n"
+         <<"  \"app_fragment_rx_count\": "<<g_rxFrags<<",\n  \"invalid_signed_or_protocol_messages\": "<<g_invalid<<",\n"
+
+         <<"  \"stage95_scheme\": \""<<g_scheme<<"\",\n"
+         <<"  \"stage95_security_class\": \""<<((g_scheme=="direct"||g_scheme=="aggregation")?"SERVICE_REFERENCE_NO_QUORUM":"QUORUM_CERTIFIED")<<"\",\n"
+         <<"  \"stage95_quorum_threshold\": "<<g_rounds[0].quorum<<",\n"
+         <<"  \"stage95_committee_size\": "<<g_rounds[0].policy.committee.size()<<",\n"
+         <<"  \"stage95_attack\": \""<<g_attack<<"\",\n"
+         <<"  \"service_goal_completed_rounds\": "<<successful<<",\n"
+         <<"  \"stage94_initialization_mode\": \""<<g_initMode<<"\",\n"
+         <<"  \"stage94_schedule_policy\": \""<<g_schedulePolicy<<"\",\n"
+         <<"  \"stage94_preflight_lead_ms\": "<<g_preflightLeadMs<<",\n"
+         <<"  \"stage94_probe_udp_tx_count\": "<<g_initProbesTx<<",\n"
+         <<"  \"stage94_probe_udp_rx_count\": "<<g_initProbesRx<<",\n"
+         <<"  \"stage94_probe_udp_tx_bytes\": "<<g_initProbeBytes<<",\n"
+         <<"  \"ack_verified_rounds_native\": "<<(g_scheme=="direct"||g_scheme=="aggregation"?0:successful)<<",\n  \"per_round_acked\": [";
+        for(int i=0;i<4;i++){if(i)o<<",";o<<(g_rounds[i].acked?"true":"false");}
+        o<<"],\n  \"pcap_enabled\": "<<(pcap?"true":"false")<<"\n}\n";
+        std::cout<<"Stage9.5 ns-3 complete: "<<successful<<"/4 service goals; scheme="<<g_scheme<<"\n";
+        return 0;
+    }catch(const std::exception& e){std::cerr<<"Stage93 native error: "<<e.what()<<'\n';Simulator::Destroy();return 1;}
+}

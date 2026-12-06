@@ -1,0 +1,6 @@
+time_ms,vehicle_id,x_m,speed_mps,active
+0,V001,20,22,true
+0,V002,15,22,true
+500,V001,31,22,true
+500,V002,26,22,true
+900,V002,34.8,0,false

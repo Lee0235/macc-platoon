@@ -1,0 +1,22 @@
+# Local environments and Python build artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+/build/
+/dist/
+
+# Generated experiments and local-only files
+/results/
+/repro-output/
+/paper/
+/.workbuddy/
+*.log
+.env
+.env.*
+*.pem
+*.key

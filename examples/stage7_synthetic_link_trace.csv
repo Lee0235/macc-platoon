@@ -1,0 +1,4 @@
+time_ms,src,dst,loss_probability,rate_mbps,propagation_ms
+0,*,*,0.04,6,0.75
+150,*,*,0.18,4.5,1.1
+400,*,*,0.08,6,0.75

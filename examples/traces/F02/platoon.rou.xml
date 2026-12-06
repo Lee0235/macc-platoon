@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<routes>
+  <vType id="car" accel="2" decel="4.5" sigma="0.35" length="4.7" minGap="2.0" maxSpeed="18.0" speedFactor="normc(1,0.10,0.90,1.10)"/>
+  <route id="route0" edges="E0"/>
+  <vehicle id="V001" type="car" route="route0" depart="0.000" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V002" type="car" route="route0" depart="0.450" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V003" type="car" route="route0" depart="0.900" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V004" type="car" route="route0" depart="1.350" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V005" type="car" route="route0" depart="1.800" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V006" type="car" route="route0" depart="2.250" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V007" type="car" route="route0" depart="2.700" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V008" type="car" route="route0" depart="3.150" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V009" type="car" route="route0" depart="3.600" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V010" type="car" route="route0" depart="4.050" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V011" type="car" route="route0" depart="4.500" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V012" type="car" route="route0" depart="4.950" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V013" type="car" route="route0" depart="5.400" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V014" type="car" route="route0" depart="5.850" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V015" type="car" route="route0" depart="6.300" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V016" type="car" route="route0" depart="6.750" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V017" type="car" route="route0" depart="7.200" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V018" type="car" route="route0" depart="7.650" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V019" type="car" route="route0" depart="8.100" departSpeed="16.0" departPos="base"/>
+  <vehicle id="V020" type="car" route="route0" depart="8.550" departSpeed="16.0" departPos="base"/>
+</routes>
